@@ -190,7 +190,9 @@ extension AppViewModel {
         value = self.stripYAMLInlineComment(value).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return nil }
 
-        if (value.hasPrefix("\"") && value.hasSuffix("\"")) || (value.hasPrefix("'") && value.hasSuffix("'")) {
+        if value.count >= 2,
+           (value.hasPrefix("\"") && value.hasSuffix("\"")) || (value.hasPrefix("'") && value.hasSuffix("'"))
+        {
             value.removeFirst()
             value.removeLast()
             value = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -234,9 +236,12 @@ extension AppViewModel {
         var inSingleQuote = false
         var inDoubleQuote = false
         var isEscaped = false
+        var previousChar: Character?
         var result = ""
 
         for char in value {
+            defer { previousChar = char }
+
             if isEscaped {
                 result.append(char)
                 isEscaped = false
@@ -261,7 +266,8 @@ extension AppViewModel {
                 continue
             }
 
-            if char == "#", !inSingleQuote, !inDoubleQuote {
+            // YAML 规范中仅引号外且位于行首或空白后的 # 才视为行内注释，避免截断含 # 的未加引号值
+            if char == "#", !inSingleQuote, !inDoubleQuote, previousChar?.isWhitespace ?? true {
                 break
             }
 
