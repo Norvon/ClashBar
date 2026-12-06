@@ -30,6 +30,9 @@ help:
 		"  make clean        Remove .build, dist, .swiftpm and Packages" \
 		"" \
 		"Overrides:" \
+		"  WITH_TAILSCALE=0   Omit Prowl remote access tools (included by default)" \
+		"  GO_VERSION=...    Override pinned Go release (cached under .build)" \
+		"  TAILSCALE_VERSION=v...  Override pinned Tailscale release" \
 		"  WITH_CORE=1       Bundle mihomo core into the app/dmg" \
 		"  RELEASE_OPTIMIZE_FOR_SIZE=0  Disable -Osize for packaged builds" \
 		"  STRIP_BINARIES=0 Keep packaged app/helper binaries unstripped" \

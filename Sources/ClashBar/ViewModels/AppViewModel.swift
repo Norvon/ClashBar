@@ -360,6 +360,7 @@ final class AppViewModel: ObservableObject {
     let systemProxyService: SystemProxyService
     let tunPermissionService: TunPermissionService
     let launchAtLoginService: AppLaunchService
+    let prowlRemote: ProwlRemoteService
     let workingDirectoryManager: WorkingDirectoryManager
     let networkReachabilityMonitor: NetworkReachabilityMonitor
     let ssidMonitorService: SSIDMonitorService
@@ -466,6 +467,7 @@ final class AppViewModel: ObservableObject {
     var didPresentInitialNoCoreSetupGuide = false
 
     init(dependencies: AppDependencies) {
+        self.prowlRemote = dependencies.prowlRemote
         self.processManager = dependencies.processManager
         self.configService = dependencies.configService
         self.systemProxyService = dependencies.systemProxyService

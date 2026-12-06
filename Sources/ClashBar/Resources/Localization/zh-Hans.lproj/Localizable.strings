@@ -417,3 +417,24 @@
 "app.config.delete.message" = "此操作将永久删除配置文件。如果这是远程订阅，订阅元数据也会被一并删除。";
 "log.config.delete.success" = "已删除配置：%@";
 "log.config.delete.failed" = "删除配置失败（%@）：%@";
+
+"prowl.title" = "Prowl 远程访问";
+"prowl.port" = "Prowl 端口";
+"prowl.apply" = "应用";
+"prowl.invalid_port" = "端口必须是 1 到 65535 之间的整数。";
+"prowl.disabled" = "未启用";
+"prowl.starting" = "正在连接 Tailscale…";
+"prowl.needs_login" = "需要登录 Tailscale";
+"prowl.needs_approval" = "等待 Tailscale 管理员批准此设备";
+"prowl.waiting" = "组网已连接，等待 Prowl 在本机端口监听。";
+"prowl.ready" = "就绪，可用此地址配对";
+"prowl.in_use" = "组网已连接，端口被其他程序占用。请核对 Prowl 的端口。";
+"prowl.copy" = "复制地址和端口";
+"prowl.login" = "在浏览器登录";
+"prowl.dns_hint" = "请检查当前配置的 dns.fake-ip-filter 是否包含 +.tailscale.com 和 +.tailscale.io。";
+"prowl.error.missing" = "此构建缺少 Tailscale 工具。";
+"prowl.error.daemon" = "Tailscale 进程已退出，正在重试。";
+"prowl.error.locked" = "另一个实例正在使用此节点，正在重试。";
+"prowl.error.directory" = "无法启动 Tailscale，请检查状态目录的写入权限。";
+"prowl.error.status" = "无法读取 Tailscale 状态，正在重试。";
+"prowl.error.serve" = "TCP 转发尚未生效，正在重试。";

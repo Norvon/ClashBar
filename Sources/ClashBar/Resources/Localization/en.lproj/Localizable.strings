@@ -417,3 +417,24 @@
 "app.config.delete.message" = "This will permanently delete the config file. If it is a remote subscription, the subscription metadata will also be removed.";
 "log.config.delete.success" = "Config deleted: %@";
 "log.config.delete.failed" = "Failed to delete config (%@): %@";
+
+"prowl.title" = "Prowl Remote Access";
+"prowl.port" = "Prowl port";
+"prowl.apply" = "Apply";
+"prowl.invalid_port" = "Enter a port between 1 and 65535.";
+"prowl.disabled" = "Disabled";
+"prowl.starting" = "Connecting to Tailscale…";
+"prowl.needs_login" = "Tailscale sign-in required";
+"prowl.needs_approval" = "Waiting for a Tailscale administrator to approve this device";
+"prowl.waiting" = "Connected to Tailscale. Waiting for Prowl to listen on the local port.";
+"prowl.ready" = "Ready to pair at this address";
+"prowl.in_use" = "Connected to Tailscale. Another app is using this port. Check the port in Prowl.";
+"prowl.copy" = "Copy address and port";
+"prowl.login" = "Sign in using browser";
+"prowl.dns_hint" = "Check that dns.fake-ip-filter in the active configuration includes +.tailscale.com and +.tailscale.io.";
+"prowl.error.missing" = "This build is missing the Tailscale tool.";
+"prowl.error.daemon" = "Tailscale exited. Retrying.";
+"prowl.error.locked" = "Another instance is using this node. Retrying.";
+"prowl.error.directory" = "Could not start Tailscale. Check write access to its state directory.";
+"prowl.error.status" = "Could not read Tailscale status. Retrying.";
+"prowl.error.serve" = "TCP forwarding is not active yet. Retrying.";

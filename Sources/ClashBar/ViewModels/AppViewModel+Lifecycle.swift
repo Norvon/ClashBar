@@ -193,6 +193,7 @@ extension AppViewModel {
 
     func shutdownForTermination() async {
         self.prepareForTermination()
+        await self.prowlRemote.shutdown()
         do {
             let cleared = try await self.systemProxyService.clearOwnedProxy(terminating: true)
             self.defaults.set(cleared, forKey: self.systemProxyEnabledOnQuitKey)

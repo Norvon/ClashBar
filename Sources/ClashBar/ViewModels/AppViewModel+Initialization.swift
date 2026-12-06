@@ -48,6 +48,7 @@ extension AppViewModel {
     func start() {
         guard !self.didStart else { return }
         self.didStart = true
+        self.prowlRemote.start()
         self.bootstrapDirectoriesAndLogs()
         self.performDeferredInitialization()
     }

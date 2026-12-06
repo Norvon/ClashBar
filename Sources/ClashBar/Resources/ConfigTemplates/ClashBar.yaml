@@ -69,6 +69,8 @@ dns:
     - +.docker.io
     - +.market.xiaomi.com
     - +.push.apple.com
+    - +.tailscale.com
+    - +.tailscale.io
 
 BaseDomain: &BaseDomain { type: http, behavior: domain, interval: 86400 }
 BaseClassical:

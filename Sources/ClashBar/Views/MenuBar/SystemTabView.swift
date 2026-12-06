@@ -510,6 +510,10 @@ struct SystemTabView: TranslatingView {
             }
             .animation(.spring(response: 0.30, dampingFraction: 0.80), value: self.isExceptionsExpanded)
 
+            if !isRemote {
+                ProwlRemoteSettingsView(service: self.appViewModel.prowlRemote)
+            }
+
             VStack(spacing: 0) {
                 self.settingsCardHeader(
                     isRemote ? self.tr("ui.section.core_settings_remote") : self.tr("ui.section.core_settings"),

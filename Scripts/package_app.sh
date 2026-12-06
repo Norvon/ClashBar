@@ -270,6 +270,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleVersion</key><string>${BUILD_NUMBER}</string>
 $ICON_PLIST_ENTRY
 <key>ClashBarBundlesMihomoCore</key>${BUNDLES_MIHOMO_CORE_PLIST_VALUE}
+<key>NSLocalNetworkUsageDescription</key><string>ClashBar uses the local network to reach proxy devices and establish direct connections for Prowl remote access.</string>
 <key>NSLocationWhenInUseUsageDescription</key><string>ClashBar uses your current Wi-Fi name to switch proxy config profiles automatically.</string>
 <key>NSAppTransportSecurity</key>
 <dict>
@@ -280,6 +281,21 @@ $ICON_PLIST_ENTRY
 PLIST
 
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+
+if [ "${WITH_TAILSCALE:-1}" = "1" ]; then
+  if [ ! -x "$PREPROCESS_DIR/tailscaled" ]; then
+    echo "Missing $PREPROCESS_DIR/tailscaled. Run Scripts/build.sh app or set WITH_TAILSCALE=0." >&2
+    exit 1
+  fi
+  for language in en zh-Hans; do
+    mkdir -p "$APP/Contents/Resources/$language.lproj"
+    install -m 644 "$ROOT/Sources/ClashBar/Resources/Localization/$language.lproj/InfoPlist.strings" "$APP/Contents/Resources/$language.lproj/"
+  done
+  install -m 755 "$PREPROCESS_DIR/tailscaled" "$APP/Contents/Library/HelperTools/tailscaled"
+  mkdir -p "$APP/Contents/Resources/Tailscale"
+  install -m 644 "$PREPROCESS_DIR/tailscale-licenses/"{LICENSE,tailscale.md,apple.md} "$APP/Contents/Resources/Tailscale/"
+  codesign --force --sign "$CODESIGN_IDENTITY" "$APP/Contents/Library/HelperTools/tailscaled"
+fi
 
 if command -v codesign >/dev/null 2>&1; then
   codesign --force --sign "$CODESIGN_IDENTITY" "$APP/Contents/Library/HelperTools/$HELPER_LABEL"

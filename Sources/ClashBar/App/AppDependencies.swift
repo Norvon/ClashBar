@@ -2,6 +2,7 @@ import Foundation
 
 @MainActor
 struct AppDependencies {
+    let prowlRemote: ProwlRemoteService
     let processManager: any MihomoControlling
     let configService: ConfigService
     let systemProxyService: SystemProxyService
@@ -36,6 +37,7 @@ struct AppDependencies {
                 isDirectory: false))
 
         return AppDependencies(
+            prowlRemote: ProwlRemoteService(directory: workingDirectoryManager.rootDirectoryURL.appendingPathComponent("prowl-remote", isDirectory: true)),
             processManager: processManager,
             configService: configService,
             systemProxyService: SystemProxyService(),

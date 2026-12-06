@@ -29,6 +29,9 @@ Stages:
   all          Run preprocess + package + dmg (default).
 
 Environment:
+  WITH_TAILSCALE=0         Skip building and bundling Tailscale.
+  GO_VERSION=1.27.4        Go release downloaded into .build/tailscale.
+  TAILSCALE_VERSION=v1.106.4  Tailscale source release.
   PREPARE_MIHOMO_BINARY=0  Skip preprocessing/downloading mihomo.
   BUNDLE_MIHOMO_BINARY=0   Build a no-core app/dmg without bundled mihomo.
   RELEASE_OPTIMIZE_FOR_SIZE=0  Disable -Osize for packaged release builds.

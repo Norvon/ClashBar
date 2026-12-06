@@ -179,4 +179,7 @@ else
   rm -f "$PREPROCESSED_MIHOMO_PATH"
   echo "Skipping mihomo preprocessing because PREPARE_MIHOMO_BINARY=$PREPARE_MIHOMO_BINARY"
 fi
+if [ "${WITH_TAILSCALE:-1}" = "1" ]; then
+  "$ROOT/Scripts/prepare_tailscale.sh"
+fi
 prepare_icon
