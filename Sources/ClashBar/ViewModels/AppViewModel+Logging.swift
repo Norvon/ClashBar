@@ -17,6 +17,12 @@ extension AppViewModel {
         mihomoLogStore?.clear()
     }
 
+    /// 切换机器时只清面板，磁盘日志留给排障；还没落盘的内核日志先写进去，避免丢失。
+    func clearLogPresentation() {
+        self.flushPendingMihomoLogsIfNeeded()
+        errorLogs.removeAll(keepingCapacity: false)
+    }
+
     func appendLog(level: String, message: String) {
         self.appendLog(source: .clashbar, level: level, message: message)
     }

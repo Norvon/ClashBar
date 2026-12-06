@@ -184,6 +184,7 @@ struct RemoteMachineManagerView: TranslatingView {
 }
 
 private struct RemoteMachineRowView: View {
+    @EnvironmentObject var appViewModel: AppViewModel
     let machine: RemoteMachine
     @ObservedObject var store: RemoteMachineStore
     let onEdit: () -> Void
@@ -257,7 +258,10 @@ private struct RemoteMachineRowView: View {
                     hovered: self.isHoveringDelete,
                     destructive: true)
                 {
-                    self.store.removeMachine(id: self.machine.id)
+                    let machineID = self.machine.id
+                    Task { @MainActor in
+                        await self.appViewModel.removeRemoteMachine(id: machineID)
+                    }
                 }
                 .onHover { self.isHoveringDelete = $0 }
             }
@@ -450,7 +454,9 @@ private struct RemoteMachineEditorView: TranslatingView {
             useHTTPS: self.useHTTPS)
 
         if self.mode.machine != nil {
-            self.store.updateMachine(machine)
+            Task { @MainActor in
+                await self.appViewModel.updateRemoteMachine(machine)
+            }
         } else {
             self.store.addMachine(machine)
         }

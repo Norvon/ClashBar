@@ -2,17 +2,44 @@ import Foundation
 
 @MainActor
 extension AppViewModel {
-    func switchToMachineTarget(_ target: MachineTarget) async {
+    /// 删掉的是当前连接的机器时要真正切回本地；只清选中状态的话，请求仍会发往已删除的机器，
+    /// 轮询结果还会被当成本地设置保存。
+    func removeRemoteMachine(id: UUID) async {
+        let wasActive = self.remoteMachineStore.activeTargetID == id
+        self.remoteMachineStore.removeMachine(id: id)
+        if wasActive {
+            await self.switchToMachineTarget(.local)
+        }
+    }
+
+    /// 当前连接的机器改了地址或密钥时按新配置重连；新配置连不上就退回本地，不能继续用旧地址。
+    func updateRemoteMachine(_ machine: RemoteMachine) async {
+        let previous = self.remoteMachineStore.machines.first { $0.id == machine.id }
+        self.remoteMachineStore.updateMachine(machine)
+
+        guard self.remoteMachineStore.activeTargetID == machine.id,
+              let previous,
+              previous.controllerAddress != machine.controllerAddress || previous.secret != machine.secret
+        else { return }
+
+        if await !self.switchToMachineTarget(.remote(machine)) {
+            await self.switchToMachineTarget(.local)
+        }
+    }
+
+    /// 返回是否真的完成了切换；远程机器连不上时保持原状并返回 false。
+    @discardableResult
+    func switchToMachineTarget(_ target: MachineTarget) async -> Bool {
         if case let .remote(machine) = target {
             let status = await self.remoteMachineStore.refreshConnectivity(for: machine)
-            guard status.isConnected else { return }
+            guard status.isConnected else { return false }
         }
 
         self.remoteMachineStore.selectTarget(target)
 
         self.cancelPolling()
         self.resetTrafficPresentation()
-        self.clearAllLogs()
+        self.clearLogPresentation()
         self.clearProxyPresentation()
         self.ruleItems = []
         self.connectionsStore.connections = []
@@ -78,5 +105,6 @@ extension AppViewModel {
         if self.apiStatus == .healthy || self.apiStatus == .degraded {
             self.startPolling()
         }
+        return true
     }
 }
