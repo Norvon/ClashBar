@@ -167,11 +167,115 @@ private final class ProcessOutputBox: @unchecked Sendable {
     }
 }
 
+private final class ManagedLogPipe: @unchecked Sendable {
+    private enum ReadOutcome {
+        /// 读取到新日志字节。
+        case data(Data)
+        /// 非阻塞管道当前暂无可读字节，保留回调等待下次唤醒。
+        case wouldBlock
+        /// 读到 EOF 或管道错误，且当前调用方赢得关闭权，需撤销回调并关闭句柄。
+        case eof
+        /// 句柄已由其他路径关闭，不再访问底层 FileHandle。
+        case alreadyClosed
+    }
+
+    private let lock = NSLock()
+    private let handle: FileHandle
+    private var isClosed = false
+
+    init(handle: FileHandle) {
+        self.handle = handle
+        let fd = handle.fileDescriptor
+        let flags = Darwin.fcntl(fd, F_GETFL)
+        if flags >= 0 {
+            _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+    }
+
+    deinit {
+        self.close()
+    }
+
+    func start(onLog: @escaping @Sendable (String) -> Void) {
+        let accumulator = LineAccumulator()
+        let gate = LogFloodGate()
+        self.handle.readabilityHandler = { [weak self] readable in
+            guard let self else { return }
+
+            switch self.readChunkLocked(from: readable) {
+            case let .data(data):
+                for line in gate.accept(accumulator.append(data)) {
+                    onLog(line)
+                }
+            case .wouldBlock, .alreadyClosed:
+                return
+            case .eof:
+                // 在锁外撤掉 readabilityHandler 并关闭句柄，避免 EOF 持续唤醒占满 CPU 或与外部 close 冲突
+                readable.readabilityHandler = nil
+                try? readable.close()
+                if let tail = accumulator.flushRemaining() {
+                    onLog(tail)
+                }
+            }
+        }
+    }
+
+    func close() {
+        let shouldClose = self.lock.withLock { () -> Bool in
+            guard !self.isClosed else { return false }
+            self.isClosed = true
+            return true
+        }
+        guard shouldClose else { return }
+        self.handle.readabilityHandler = nil
+        try? self.handle.close()
+    }
+
+    private func readChunkLocked(from readable: FileHandle) -> ReadOutcome {
+        self.lock.withLock {
+            guard !self.isClosed else {
+                return .alreadyClosed
+            }
+
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let count = Darwin.read(readable.fileDescriptor, &buffer, buffer.count)
+                if count > 0 {
+                    return .data(Data(buffer[0..<count]))
+                }
+                if count == 0 {
+                    self.isClosed = true
+                    return .eof
+                }
+                if errno == EINTR {
+                    continue
+                }
+                if errno == EAGAIN || errno == EWOULDBLOCK {
+                    return .wouldBlock
+                }
+                self.isClosed = true
+                return .eof
+            }
+        }
+    }
+}
+
 final class MihomoProcessManager: MihomoControlling, @unchecked Sendable {
+    private enum StartOutcome {
+        /// 进程启动成功并处于运行态。
+        case running(CoreLifecycleStatus)
+        /// 进程在登记前即退出，需要立即补发退出通知。
+        case terminatedEarly(code: Int32, intentional: Bool, pipes: [ManagedLogPipe])
+        /// 启动期间收到外部 stop()，需要立即终止刚拉起的进程。
+        case stopRequested
+    }
+
     private(set) var status: CoreLifecycleStatus = .stopped
     private var process: Process?
-    private var stdoutHandle: FileHandle?
-    private var stderrHandle: FileHandle?
+    private var launchingProcess: Process?
+    private var earlyTerminationCode: Int32?
+    private var stdoutPipe: ManagedLogPipe?
+    private var stderrPipe: ManagedLogPipe?
     private var intentionalStop = false
     private let lock = NSLock()
     private let fileManager: FileManager
@@ -226,19 +330,27 @@ final class MihomoProcessManager: MihomoControlling, @unchecked Sendable {
         let outputPipe = Pipe()
         proc.standardOutput = outputPipe
         proc.standardError = outputPipe
-        let outputBox = ProcessOutputBox()
-        let outputDrainGroup = DispatchGroup()
-        outputDrainGroup.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-            outputBox.store(outputData)
-            outputDrainGroup.leave()
-        }
 
         do {
             try proc.run()
         } catch {
+            // 启动失败时进程不会接管写端，需手动关闭管道避免后续读取阻塞和句柄泄漏
+            try? outputPipe.fileHandleForWriting.close()
+            try? outputPipe.fileHandleForReading.close()
             throw MihomoConfigValidationError.launchFailed("Failed to run mihomo -t: \(error.localizedDescription)")
+        }
+
+        let readHandle = outputPipe.fileHandleForReading
+        let outputBox = ProcessOutputBox()
+        let outputDrainGroup = DispatchGroup()
+        outputDrainGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer {
+                try? readHandle.close()
+                outputDrainGroup.leave()
+            }
+            let outputData = (try? readHandle.readToEnd()) ?? Data()
+            outputBox.store(outputData)
         }
 
         let didExit = self.waitForProcessExit(proc, timeout: self.configValidationTimeout)
@@ -302,11 +414,14 @@ final class MihomoProcessManager: MihomoControlling, @unchecked Sendable {
         let stderr = Pipe()
         proc.standardOutput = stdout
         proc.standardError = stderr
-        self.stdoutHandle = stdout.fileHandleForReading
-        self.stderrHandle = stderr.fileHandleForReading
-
-        self.wireLogPipe(stdout.fileHandleForReading)
-        self.wireLogPipe(stderr.fileHandleForReading)
+        let stdoutPipe = ManagedLogPipe(handle: stdout.fileHandleForReading)
+        let stderrPipe = ManagedLogPipe(handle: stderr.fileHandleForReading)
+        stdoutPipe.start { [weak self] line in
+            self?.onLog?(line)
+        }
+        stderrPipe.start { [weak self] line in
+            self?.onLog?(line)
+        }
 
         proc.terminationHandler = { [weak self] terminatedProcess in
             guard let self else { return }
@@ -314,26 +429,68 @@ final class MihomoProcessManager: MihomoControlling, @unchecked Sendable {
             self.handleProcessTermination(terminatedProcess, code: code)
         }
 
+        // 在 proc.run() 前登记 launchingProcess，防止子进程秒退时 terminationHandler 丢事件
+        self.lock.withLock {
+            self.launchingProcess = proc
+            self.earlyTerminationCode = nil
+            self.stdoutPipe = stdoutPipe
+            self.stderrPipe = stderrPipe
+        }
+
         do {
             try proc.run()
-            self.lock.withLock {
+            let outcome = self.lock.withLock { () -> StartOutcome in
+                self.launchingProcess = nil
+                if let earlyCode = self.earlyTerminationCode {
+                    let intentional = self.intentionalStop
+                    self.earlyTerminationCode = nil
+                    self.intentionalStop = false
+                    self.process = nil
+                    self.status = .stopped
+                    return .terminatedEarly(
+                        code: earlyCode,
+                        intentional: intentional,
+                        pipes: self.detachPipeHandlesLocked())
+                }
+
+                let runningStatus = CoreLifecycleStatus.running(pid: proc.processIdentifier)
                 self.process = proc
-                self.status = .running(pid: proc.processIdentifier)
+                self.status = runningStatus
+                if self.intentionalStop {
+                    return .stopRequested
+                }
+                return .running(runningStatus)
             }
-            let startMessage =
-                "[mihomo started] pid=\(proc.processIdentifier) " +
-                "controller=\(controller) " +
-                "binary=\(binary) " +
-                "workdir=\(workingDirectoryURL.path)"
-            self.onLog?(startMessage)
-            return self.status
+
+            switch outcome {
+            case let .terminatedEarly(code, intentional, pipes):
+                self.closePipes(pipes)
+                self.notifyProcessTermination(code: code, intentional: intentional)
+                return .stopped
+            case .stopRequested:
+                self.stop()
+                return .stopped
+            case let .running(runningStatus):
+                let startMessage =
+                    "[mihomo started] pid=\(proc.processIdentifier) " +
+                    "controller=\(controller) " +
+                    "binary=\(binary) " +
+                    "workdir=\(workingDirectoryURL.path)"
+                self.onLog?(startMessage)
+                return runningStatus
+            }
         } catch {
             let reason = "Failed to launch mihomo: \(error.localizedDescription)"
-            self.lock.withLock {
+            let pipes = self.lock.withLock { () -> [ManagedLogPipe] in
+                self.launchingProcess = nil
+                self.earlyTerminationCode = nil
                 self.status = .failed(reason: reason)
                 self.intentionalStop = false
-                self.releasePipeHandlesLocked()
+                return self.detachPipeHandlesLocked()
             }
+            self.closePipes(pipes)
+            try? stdout.fileHandleForWriting.close()
+            try? stderr.fileHandleForWriting.close()
             self.onLog?("[mihomo error] \(reason)")
             throw error
         }
@@ -353,11 +510,15 @@ final class MihomoProcessManager: MihomoControlling, @unchecked Sendable {
         }
 
         guard let running else {
-            self.lock.withLock {
+            let pipes = self.lock.withLock { () -> [ManagedLogPipe] in
+                guard self.launchingProcess == nil else {
+                    return []
+                }
                 self.status = .stopped
                 self.intentionalStop = false
-                self.releasePipeHandlesLocked()
+                return self.detachPipeHandlesLocked()
             }
+            self.closePipes(pipes)
             return
         }
 
@@ -376,8 +537,9 @@ final class MihomoProcessManager: MihomoControlling, @unchecked Sendable {
 
         self.onLog?("[mihomo stop] force kill pid=\(running.processIdentifier)")
         _ = Darwin.kill(running.processIdentifier, SIGKILL)
-        _ = self.waitForProcessExit(running, timeout: 1.0)
-        self.handleProcessTermination(running, code: running.terminationStatus)
+        // 未确认退出前读取 terminationStatus 会抛出不可捕获的 NSInvalidArgumentException
+        let exitCode = self.waitForProcessExit(running, timeout: 1.0) ? running.terminationStatus : nil
+        self.handleProcessTermination(running, code: exitCode)
     }
 
     func stopAsync() async {
@@ -399,27 +561,40 @@ final class MihomoProcessManager: MihomoControlling, @unchecked Sendable {
         }
     }
 
-    private func handleProcessTermination(_ terminatedProcess: Process, code: Int32) {
-        let outcome = self.lock.withLock { () -> (handled: Bool, intentional: Bool) in
-            guard let current = process, current === terminatedProcess else {
-                return (false, false)
+    private func handleProcessTermination(_ terminatedProcess: Process, code: Int32?) {
+        let outcome = self.lock.withLock { () -> (handled: Bool, intentional: Bool, pipes: [ManagedLogPipe]) in
+            if self.process == nil, self.launchingProcess === terminatedProcess {
+                if let code {
+                    self.earlyTerminationCode = code
+                }
+                return (false, false, [])
+            }
+
+            guard let current = self.process, current === terminatedProcess else {
+                return (false, false, [])
             }
 
             let intentional = self.intentionalStop
             self.intentionalStop = false
             self.process = nil
             self.status = .stopped
-            self.releasePipeHandlesLocked()
-            return (true, intentional)
+            return (true, intentional, self.detachPipeHandlesLocked())
         }
 
         guard outcome.handled else { return }
 
-        if outcome.intentional {
-            self.onLog?("[mihomo stopped] exit=\(code)")
+        self.closePipes(outcome.pipes)
+        self.notifyProcessTermination(code: code, intentional: outcome.intentional)
+    }
+
+    private func notifyProcessTermination(code: Int32?, intentional: Bool) {
+        if intentional {
+            let exitDescription = code.map(String.init) ?? "unknown"
+            self.onLog?("[mihomo stopped] exit=\(exitDescription)")
         } else {
-            self.onLog?("[mihomo terminated] exit=\(code)")
-            self.onTermination?(code)
+            let resolvedCode = code ?? -1
+            self.onLog?("[mihomo terminated] exit=\(resolvedCode)")
+            self.onTermination?(resolvedCode)
         }
     }
 
@@ -682,29 +857,16 @@ final class MihomoProcessManager: MihomoControlling, @unchecked Sendable {
         return configDirectoryURL
     }
 
-    private func wireLogPipe(_ handle: FileHandle) {
-        let accumulator = LineAccumulator()
-        let gate = LogFloodGate()
-        handle.readabilityHandler = { [weak self] readable in
-            let data = readable.availableData
-            if data.isEmpty {
-                if let tail = accumulator.flushRemaining() {
-                    self?.onLog?(tail)
-                }
-                return
-            }
-            for line in gate.accept(accumulator.append(data)) {
-                self?.onLog?(line)
-            }
-        }
+    private func detachPipeHandlesLocked() -> [ManagedLogPipe] {
+        let pipes = [self.stdoutPipe, self.stderrPipe].compactMap(\.self)
+        self.stdoutPipe = nil
+        self.stderrPipe = nil
+        return pipes
     }
 
-    private func releasePipeHandlesLocked() {
-        self.stdoutHandle?.readabilityHandler = nil
-        self.stderrHandle?.readabilityHandler = nil
-        self.stdoutHandle?.closeFile()
-        self.stderrHandle?.closeFile()
-        self.stdoutHandle = nil
-        self.stderrHandle = nil
+    private func closePipes(_ pipes: [ManagedLogPipe]) {
+        for pipe in pipes {
+            pipe.close()
+        }
     }
 }
