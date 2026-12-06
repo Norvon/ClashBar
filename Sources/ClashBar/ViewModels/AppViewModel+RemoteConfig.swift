@@ -29,9 +29,9 @@ extension AppViewModel {
 
         let targetURL = configDirectory.appendingPathComponent(fileName, isDirectory: false)
         let existsAlready = FileManager.default.fileExists(atPath: targetURL.path)
-        let existingIsRemote = self.remoteConfigSubscriptions[fileName] != nil
+        let existingSubscription = self.remoteConfigSubscriptions[fileName]
 
-        if existsAlready, !existingIsRemote {
+        if existsAlready, existingSubscription == nil {
             guard self.confirmOverwriteConfig(named: fileName) else {
                 appendLog(level: "info", message: tr("log.config.import.cancelled", fileName))
                 return
@@ -41,7 +41,8 @@ extension AppViewModel {
         do {
             let userAgent = await remoteSubscriptionUserAgent()
             let data = try await downloadRemoteConfigData(from: remoteURL, userAgent: userAgent)
-            try writeConfigData(data, to: targetURL)
+            _ = try await self.installRemoteConfig(data, at: targetURL, subscription: existingSubscription)
+            guard self.remoteConfigSubscriptions[fileName] == existingSubscription else { return }
 
             let subscription = RemoteConfigSubscription(
                 urlString: remoteURL.absoluteString,
@@ -52,11 +53,14 @@ extension AppViewModel {
             let message = tr("log.config.import_remote.success", fileName)
             appendLog(level: "info", message: message)
 
-            if existsAlready, self.shouldAutoReloadCurrentConfig(updatedFileNames: [fileName]) {
-                await self.reloadConfig()
-            }
-
             self.presentRemoteConfigImportResultAlert(success: true, message: message)
+        } catch is CancellationError {
+            return
+        } catch is RemoteConfigUpdateInProgressError {
+            // 用户主动导入不能毫无反应，提示稍后重试。
+            let message = tr("log.config.remote.update_in_progress", fileName)
+            appendLog(level: "warning", message: message)
+            self.presentRemoteConfigImportResultAlert(success: false, message: message)
         } catch {
             let message = tr("log.config.import_remote.failed", fileName, error.localizedDescription)
             appendLog(level: "error", message: message)
@@ -75,7 +79,7 @@ extension AppViewModel {
         }
 
         let userAgent = await remoteSubscriptionUserAgent()
-        var updatedFileNames: Set<String> = []
+        var updatedCount = 0
         var failedCount = 0
 
         for fileName in subscriptions.keys.sorted() {
@@ -97,6 +101,7 @@ extension AppViewModel {
             let checkAt = Date()
             do {
                 let data = try await downloadRemoteConfigData(from: remoteURL, userAgent: userAgent)
+                let didWrite = try await self.installRemoteConfig(data, at: targetURL, subscription: sub)
                 guard let refreshedSubscription = self.checkedRemoteConfigSubscription(
                     for: fileName,
                     baseline: sub,
@@ -104,13 +109,12 @@ extension AppViewModel {
                 else {
                     continue
                 }
-                let didWrite = try self.writeConfigData(data, to: targetURL)
                 self.remoteConfigSubscriptions[fileName] = refreshedSubscription
                 if didWrite {
-                    updatedFileNames.insert(fileName)
-                    self.refreshConfigStateAfterMutation()
-                    self.syncConfigSignatureSnapshotToMonitorBaseline()
+                    updatedCount += 1
                 }
+            } catch is CancellationError, is RemoteConfigUpdateInProgressError {
+                continue
             } catch {
                 guard let refreshedSubscription = self.checkedRemoteConfigSubscription(
                     for: fileName,
@@ -128,11 +132,7 @@ extension AppViewModel {
         }
 
         self.persistRemoteConfigSubscriptions()
-        appendLog(level: "info", message: tr("log.config.remote.update_summary", updatedFileNames.count, failedCount))
-
-        if self.shouldAutoReloadCurrentConfig(updatedFileNames: updatedFileNames) {
-            await self.reloadConfig()
-        }
+        appendLog(level: "info", message: tr("log.config.remote.update_summary", updatedCount, failedCount))
     }
 
     func deleteConfigFile(named fileName: String) async {
@@ -272,6 +272,8 @@ extension AppViewModel {
         do {
             let userAgent = await self.remoteSubscriptionUserAgent()
             let data = try await self.downloadRemoteConfigData(from: remoteURL, userAgent: userAgent)
+            let targetURL = configDirectory.appendingPathComponent(fileName, isDirectory: false)
+            _ = try await self.installRemoteConfig(data, at: targetURL, subscription: sub)
             guard let refreshedSubscription = self.checkedRemoteConfigSubscription(
                 for: fileName,
                 baseline: sub,
@@ -279,25 +281,15 @@ extension AppViewModel {
             else {
                 return
             }
-            let targetURL = configDirectory.appendingPathComponent(fileName, isDirectory: false)
-            let didWrite = try self.writeConfigData(data, to: targetURL)
-
             self.remoteConfigSubscriptions[fileName] = refreshedSubscription
             self.persistRemoteConfigSubscriptions()
-
-            if didWrite {
-                self.refreshConfigStateAfterMutation()
-                self.syncConfigSignatureSnapshotToMonitorBaseline()
-
-                if self.shouldAutoReloadCurrentConfig(updatedFileNames: [fileName]) {
-                    await self.reloadConfig()
-                }
-            }
 
             self.setRemoteConfigMenuState(
                 for: fileName,
                 phase: .idle,
                 updatedAt: self.remoteConfigUpdatedAt(for: fileName) ?? Date())
+        } catch is CancellationError, is RemoteConfigUpdateInProgressError {
+            return
         } catch {
             guard let refreshedSubscription = self.checkedRemoteConfigSubscription(
                 for: fileName,
@@ -315,21 +307,52 @@ extension AppViewModel {
         }
     }
 
-    func reloadConfig() async {
-        let actionName = tr("log.action_name.reload_config")
-        let expectedTunEnabled = isTunEnabled
-
-        do {
-            ensureAPIClient()
-            guard let configPath = await self.resolveSelectedConfigPath() else {
-                appendLog(level: "error", message: tr("log.start.no_config"))
-                return
+    private func installRemoteConfig(
+        _ data: Data, at target: URL, subscription: RemoteConfigSubscription?) async throws -> Bool
+    {
+        let name = target.lastPathComponent
+        guard self.remoteConfigSubscriptions[name] == subscription else { throw CancellationError() }
+        return try await self.configService.updateRemoteConfig(data, at: target) { candidate in
+            do {
+                try await self.processManager.validateConfig(configPath: candidate.path)
+            } catch MihomoBinaryResolutionError.binaryNotFound {
+                // 没有本地内核（无内核安装包或只连远程机器）时无法校验，按原来的方式直接写入。
             }
-            try await self.clientOrThrow().requestNoResponse(.putConfigs(force: false, path: configPath, payload: nil))
-            try await self.restoreTunAfterConfigReloadIfNeeded(expectedEnabled: expectedTunEnabled)
-            appendLog(level: "info", message: tr("log.action.success", actionName))
+            guard self.remoteConfigSubscriptions[name] == subscription else { throw CancellationError() }
+        } didChangeFile: {
+            self.refreshConfigStateAfterMutation()
+            self.syncConfigSignatureSnapshotToMonitorBaseline()
+        } reload: {
+            if self.shouldAutoReloadCurrentConfig(updatedFileNames: [name]) {
+                try await self.reloadConfig(at: target.path)
+            }
+        }
+    }
+
+    func reloadConfig() async {
+        guard let path = await self.resolveSelectedConfigPath() else {
+            appendLog(level: "error", message: tr("log.start.no_config"))
+            return
+        }
+        do {
+            try await self.reloadConfig(at: path)
         } catch {
-            appendLog(level: "error", message: tr("log.action.failed", actionName, error.localizedDescription))
+            let action = tr("log.action_name.reload_config")
+            appendLog(level: "error", message: tr("log.action.failed", action, error.localizedDescription))
+        }
+    }
+
+    private func reloadConfig(at path: String) async throws {
+        let expectedTunEnabled = self.isTunEnabled
+        let controller = self.controller
+        try await self.clientOrThrow().requestNoResponse(.putConfigs(force: false, path: path, payload: nil))
+        guard controller == self.controller, path == self.configService.selectedConfig?.path else { return }
+        // 内核已接受新配置，恢复 TUN 失败时仍需保持磁盘与内核一致。
+        do {
+            try await self.restoreTunAfterConfigReloadIfNeeded(expectedEnabled: expectedTunEnabled)
+            appendLog(level: "info", message: tr("log.action.success", tr("log.action_name.reload_config")))
+        } catch {
+            appendLog(level: "error", message: tr("log.tun.toggle_failed", self.tunErrorMessage(error)))
         }
     }
 

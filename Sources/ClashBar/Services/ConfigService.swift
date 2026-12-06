@@ -306,10 +306,14 @@ struct ConfigImportService {
     }
 }
 
+/// 同一份订阅已有更新在进行，本次写入被跳过。
+struct RemoteConfigUpdateInProgressError: Error {}
+
 @MainActor
 final class ConfigService {
     let configManager: ConfigDirectoryManager
     let configImportService: ConfigImportService
+    private var updatingRemoteConfigs: Set<URL> = []
 
     init(
         configManager: ConfigDirectoryManager,
@@ -355,6 +359,58 @@ final class ConfigService {
     @discardableResult
     func writeConfigData(_ data: Data, to targetURL: URL) throws -> Bool {
         try self.configImportService.writeConfigData(data, to: targetURL)
+    }
+
+    func updateRemoteConfig(
+        _ data: Data,
+        at target: URL,
+        validate: (URL) async throws -> Void,
+        didChangeFile: () -> Void,
+        reload: () async throws -> Void) async throws -> Bool
+    {
+        guard self.updatingRemoteConfigs.insert(target).inserted else { throw RemoteConfigUpdateInProgressError() }
+        defer { self.updatingRemoteConfigs.remove(target) }
+        let previous = try self.existingData(at: target)
+        guard previous != data else { return false }
+
+        // 同目录保留相对路径的含义；隐藏文件不会被配置列表选中。
+        let candidate = target.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).yaml")
+        let files = FileManager.default
+        defer { if files.fileExists(atPath: candidate.path) { try? files.removeItem(at: candidate) } }
+        try self.writeConfigData(data, to: candidate)
+        try await validate(candidate)
+        try Task.checkCancellation()
+        guard try self.existingData(at: target) == previous else { throw CocoaError(.fileWriteFileExists) }
+
+        if previous == nil {
+            try files.moveItem(at: candidate, to: target)
+        } else {
+            _ = try files.replaceItemAt(target, withItemAt: candidate)
+        }
+        didChangeFile()
+        do {
+            try await reload()
+        } catch {
+            // 重载期间用户可能已编辑或删除配置，只撤销这次写入。
+            if try self.existingData(at: target) == data {
+                if let previous {
+                    try previous.write(to: target, options: .atomic)
+                } else {
+                    try files.removeItem(at: target)
+                }
+                didChangeFile()
+            }
+            throw error
+        }
+        return true
+    }
+
+    private func existingData(at url: URL) throws -> Data? {
+        do {
+            return try Data(contentsOf: url)
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        }
     }
 
     func normalizedConfigFileName(_ fileName: String, fallback: String? = nil) -> String? {

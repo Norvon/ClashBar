@@ -334,6 +334,7 @@
 "log.config.remote.no_sources" = "No subscription sources available for update";
 "log.config.remote.update_item_failed" = "Subscription update failed (%@): %@";
 "log.config.remote.update_summary" = "Subscription update completed: %d succeeded, %d failed";
+"log.config.remote.update_in_progress" = "Subscription is already updating (%@). Try again later.";
 "log.config.show_in_finder.failed" = "Failed to open config directory in Finder: %@";
 "log.core.show_in_finder.failed" = "Failed to open core directory in Finder: %@";
 "log.core_upgrade.updated" = "Core upgrade request finished";
