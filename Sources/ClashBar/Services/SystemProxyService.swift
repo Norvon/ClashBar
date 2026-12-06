@@ -87,18 +87,35 @@ private final class ContinuationBox<Value: Sendable>: @unchecked Sendable {
     }
 }
 
-struct SystemProxyService {
+final class SystemProxyService: Sendable {
+    private struct AppliedTarget: Codable {
+        let host: String
+        let httpPort: Int
+        let httpsPort: Int
+        let socksPort: Int
+        let isLocal: Bool
+    }
+
+    private let appliedTargetKey = "clashbar.system_proxy.applied_target"
+    @MainActor private var lastMutation: Task<Bool, Error>?
+    @MainActor private var isTerminating = false
     private let helperResponseTimeoutNanoseconds: UInt64 = 4_000_000_000
     private let helperLaunchRetryDelayNanoseconds: UInt64 = 250_000_000
     private let helperLaunchRetryAttempts = 4
 
-    func apply(enabled: Bool, host: String, ports: SystemProxyPorts) async throws {
+    @MainActor
+    func enable(host: String, ports: SystemProxyPorts, isLocal: Bool) async throws {
+        guard !self.isTerminating else { throw CancellationError() }
         try self.validateHost(host)
-        try await self.ensureHelperReadyForUse(installIfNeeded: true)
-
-        if enabled {
-            let resolvedPorts = try self.validateAndResolvePorts(ports, requiresEnabledPort: true)
-            try await self.invokeMutation { helper, completion in
+        let resolvedPorts = try self.validateAndResolvePorts(ports, requiresEnabledPort: true)
+        let target = AppliedTarget(
+            host: host, httpPort: resolvedPorts.httpPort, httpsPort: resolvedPorts.httpsPort,
+            socksPort: resolvedPorts.socksPort, isLocal: isLocal)
+        let record = try JSONEncoder().encode(target)
+        _ = try await self.serializeMutation {
+            try await self.ensureHelperReadyForUse(installIfNeeded: true)
+            guard !self.isTerminating else { throw CancellationError() }
+            try await self.invokeMutation { @Sendable helper, completion in
                 helper.setSystemProxy(
                     host: host,
                     httpPort: resolvedPorts.httpPort,
@@ -106,11 +123,66 @@ struct SystemProxyService {
                     socksPort: resolvedPorts.socksPort,
                     completion: completion)
             }
-        } else {
-            try await self.invokeMutation { helper, completion in
+            UserDefaults.standard.set(record, forKey: self.appliedTargetKey)
+            return true
+        }
+    }
+
+    /// 用户主动关闭时照旧清除全部代理、不判断归属：界面已经显示关闭，就不能留下代理。
+    @MainActor
+    func disable() async throws {
+        _ = try await self.serializeMutation {
+            try await self.ensureHelperReadyForUse(installIfNeeded: true)
+            try await self.invokeMutation { @Sendable helper, completion in
                 helper.clearSystemProxy(completion: completion)
             }
+            UserDefaults.standard.removeObject(forKey: self.appliedTargetKey)
+            return true
         }
+    }
+
+    @MainActor
+    func clearOwnedProxy(localOnly: Bool = false, terminating: Bool = false) async throws -> Bool {
+        if terminating { self.isTerminating = true }
+        return try await self.serializeMutation {
+            guard let data = UserDefaults.standard.data(forKey: self.appliedTargetKey),
+                  let target = try? JSONDecoder().decode(AppliedTarget.self, from: data),
+                  !localOnly || target.isLocal
+            else { return false }
+
+            try await self.ensureHelperReadyForUse(installIfNeeded: false)
+            let cleared: Bool = try await self.invokeHelperOnce(timeout: .seconds(2)) { @Sendable helper, completion in
+                // 只看当前生效的代理是否仍指向 ClashBar 记下的地址。不能要求每个网络服务都一致：
+                // 新插网卡或用户改过某个服务后会被误判成别人的代理，留下指向已停内核的代理导致断网。
+                helper.getSystemProxyActiveTarget { success, host, port, message in
+                    let isOwned = host?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .caseInsensitiveCompare(target.host) == .orderedSame
+                        && port > 0
+                        && [target.httpPort, target.httpsPort, target.socksPort].contains(port)
+                    guard success, isOwned else {
+                        completion(Self.mapHelperResult(success: success, message: message, value: false))
+                        return
+                    }
+                    helper.clearSystemProxy { success, message in
+                        completion(Self.mapHelperResult(success: success, message: message, value: true))
+                    }
+                }
+            }
+            UserDefaults.standard.removeObject(forKey: self.appliedTargetKey)
+            return cleared
+        }
+    }
+
+    @MainActor
+    private func serializeMutation(_ operation: @escaping @MainActor () async throws -> Bool) async throws -> Bool {
+        // 等上一次写入确认后再检查归属，避免清理请求越过正在切换的代理。
+        let previous = self.lastMutation
+        let task = Task {
+            _ = await previous?.result
+            return try await operation()
+        }
+        self.lastMutation = task
+        return try await task.value
     }
 
     func isEnabled() async throws -> Bool {
@@ -487,6 +559,7 @@ struct SystemProxyService {
     }
 
     private func invokeHelperOnce<Value: Sendable>(
+        timeout: DispatchTimeInterval? = nil,
         _ invoke: @escaping (ProxyHelperProtocol, @escaping (Result<Value, Error>) -> Void) -> Void) async throws
         -> Value
     {
@@ -499,7 +572,7 @@ struct SystemProxyService {
                     with: .failure(
                         SystemProxyServiceError.helperConnectionFailed("Helper response timed out.")))
             }
-            let timeoutInterval = DispatchTimeInterval.nanoseconds(Int(self.helperResponseTimeoutNanoseconds))
+            let timeoutInterval = timeout ?? .nanoseconds(Int(self.helperResponseTimeoutNanoseconds))
             DispatchQueue.global(qos: .userInitiated).asyncAfter(
                 deadline: .now() + timeoutInterval,
                 execute: timeoutWorkItem)
@@ -523,29 +596,6 @@ struct SystemProxyService {
                 box.resume(with: result)
             }
         }
-    }
-
-    func clearBlocking(timeout: TimeInterval = 2.0) {
-        let semaphore = DispatchSemaphore(value: 0)
-
-        DispatchQueue.global(qos: .userInitiated).async { [self] in
-            let connection = self.makeConnection()
-
-            guard let helper = connection.remoteObjectProxyWithErrorHandler({ _ in
-                semaphore.signal()
-            }) as? ProxyHelperProtocol else {
-                connection.invalidate()
-                semaphore.signal()
-                return
-            }
-
-            helper.clearSystemProxy { _, _ in
-                connection.invalidate()
-                semaphore.signal()
-            }
-        }
-
-        _ = semaphore.wait(timeout: .now() + timeout)
     }
 
     private func makeConnection() -> NSXPCConnection {

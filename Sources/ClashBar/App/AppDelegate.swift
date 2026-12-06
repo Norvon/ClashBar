@@ -5,6 +5,7 @@ final class ClashBarAppDelegate: NSObject, NSApplicationDelegate {
     let appViewModel = AppViewModel(dependencies: .live)
     private var statusItemController: StatusItemController?
     private var windowObservers: [any NSObjectProtocol] = []
+    private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         UserDefaults.standard.register(defaults: [
@@ -50,13 +51,23 @@ final class ClashBarAppDelegate: NSObject, NSApplicationDelegate {
         self.appViewModel.handleApplicationDidBecomeActive()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if !self.isTerminating {
+            self.isTerminating = true
+            Task {
+                await self.appViewModel.shutdownForTermination()
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         for observer in self.windowObservers {
             NotificationCenter.default.removeObserver(observer)
         }
         self.windowObservers.removeAll()
 
-        self.appViewModel.shutdownForTermination()
         self.statusItemController?.shutdown()
         self.statusItemController = nil
     }

@@ -184,7 +184,6 @@ extension AppViewModel {
     }
 
     func quitApp() async {
-        self.prepareForTermination()
         self.isPanelPresented = false
         for window in NSApplication.shared.windows {
             window.orderOut(nil)
@@ -192,12 +191,19 @@ extension AppViewModel {
         NSApplication.shared.terminate(nil)
     }
 
-    func shutdownForTermination() {
+    func shutdownForTermination() async {
         self.prepareForTermination()
-        self.systemProxyService.clearBlocking(timeout: 2.0)
-        if processManager.isRunning {
-            self.processManager.stopImmediately()
+        do {
+            let cleared = try await self.systemProxyService.clearOwnedProxy(terminating: true)
+            self.defaults.set(cleared, forKey: self.systemProxyEnabledOnQuitKey)
+        } catch {
+            let message = tr("log.system_proxy.toggle_failed", self.systemProxyErrorMessage(error))
+            self.appendLog(level: "error", message: message)
         }
+        if processManager.isRunning {
+            await self.processManager.stop()
+        }
+        self.clashbarLogStore?.flush()
     }
 
     func cancelOwnedTasks() {
@@ -233,7 +239,6 @@ extension AppViewModel {
     }
 
     private func prepareForTermination() {
-        self.defaults.set(self.isSystemProxyEnabled, forKey: self.systemProxyEnabledOnQuitKey)
         self.cancelOwnedTasks()
         self.flushPendingMihomoLogsIfNeeded()
         self.clashbarLogStore?.flush()
@@ -418,7 +423,13 @@ extension AppViewModel {
         defer { self.isProxySyncing = false }
 
         do {
-            try await self.applySystemProxy(enabled: false, host: self.controllerHost(), ports: .disabled)
+            guard try await self.systemProxyService.clearOwnedProxy(localOnly: true) else {
+                // 代理已被其他程序接管，后续启动也不能用旧端口覆盖它。
+                self.pendingCoreFeatureRecoveryState = recovery.tunEnabled
+                    ? CoreFeatureRecoveryState(systemProxyEnabled: false, tunEnabled: true) : nil
+                await self.refreshSystemProxyStatus()
+                return
+            }
             self.isSystemProxyEnabled = false
             self.systemProxyActiveDisplay = nil
             self.clearSystemProxyOpenFailureHint()

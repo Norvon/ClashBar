@@ -145,7 +145,25 @@ extension AppViewModel {
     }
 
     func applySystemProxy(enabled: Bool, host: String, ports: SystemProxyPorts) async throws {
-        try await self.systemProxyService.apply(enabled: enabled, host: host, ports: ports)
+        if enabled {
+            try await self.systemProxyService.enable(host: host, ports: ports, isLocal: !self.isRemoteTarget)
+        } else {
+            try await self.systemProxyService.disable()
+        }
+    }
+
+    func clearLocalSystemProxyAfterCoreExit() async {
+        do {
+            if try await self.systemProxyService.clearOwnedProxy(localOnly: true) {
+                self.isSystemProxyEnabled = false
+                self.systemProxyActiveDisplay = nil
+                self.clearSystemProxyOpenFailureHint()
+            }
+        } catch {
+            let message = tr("log.system_proxy.toggle_failed", self.systemProxyErrorMessage(error))
+            self.appendLog(level: "error", message: message)
+            await self.refreshSystemProxyStatus()
+        }
     }
 
     func readSystemProxyEnabledState() async throws -> Bool {
